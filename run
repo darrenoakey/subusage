@@ -2,7 +2,7 @@
 set -eu
 
 PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
-SOURCE_ROOT="$PROJECT_ROOT/src"
+SOURCE_ROOT="$PROJECT_ROOT"
 TEST_OUTPUT="$PROJECT_ROOT/output/testing"
 mkdir -p "$TEST_OUTPUT"
 
