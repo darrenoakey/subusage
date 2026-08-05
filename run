@@ -1,0 +1,63 @@
+#!/bin/sh
+set -eu
+
+PROJECT_ROOT="$(cd "$(dirname "$0")" && pwd)"
+SOURCE_ROOT="$PROJECT_ROOT/src"
+TEST_OUTPUT="$PROJECT_ROOT/output/testing"
+mkdir -p "$TEST_OUTPUT"
+
+format() {
+    cd "$SOURCE_ROOT"
+    gofmt -w .
+}
+
+test_all() {
+    cd "$SOURCE_ROOT"
+    if go test ./... -count=1 "$@" >"$TEST_OUTPUT/test.log" 2>&1; then
+        cat "$TEST_OUTPUT/test.log"
+    else
+        status=$?
+        cat "$TEST_OUTPUT/test.log"
+        return "$status"
+    fi
+}
+
+check() {
+    cd "$SOURCE_ROOT"
+    unformatted="$(gofmt -l .)"
+    if [ -n "$unformatted" ]; then
+        echo "unformatted files:"
+        echo "$unformatted"
+        return 1
+    fi
+    go vet ./...
+    if command -v golangci-lint >/dev/null 2>&1; then
+        golangci-lint run ./...
+    fi
+    if go test ./... -count=1 >"$TEST_OUTPUT/check.log" 2>&1; then
+        cat "$TEST_OUTPUT/check.log"
+    else
+        status=$?
+        cat "$TEST_OUTPUT/check.log"
+        return "$status"
+    fi
+}
+
+deploy() {
+    echo "No runtime deployment: verifying the publishable library artifact."
+    check
+}
+
+health() {
+    echo "No runtime health endpoint: verifying the publishable library artifact."
+    check
+}
+
+case "${1:-}" in
+    fmt) format ;;
+    test) shift; test_all "$@" ;;
+    check) check ;;
+    deploy) deploy ;;
+    health) health ;;
+    *) echo "usage: ./run {fmt|test|check|deploy|health}"; exit 2 ;;
+esac
