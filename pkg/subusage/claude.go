@@ -13,12 +13,14 @@ import (
 )
 
 const (
-	claudeMessagesUrl            = "https://api.anthropic.com/v1/messages"
-	claudeTokenUrl               = "https://platform.claude.com/v1/oauth/token"
-	claudeClientId               = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-	claudeProbeModel             = "claude-haiku-4-5-20251001"
-	claudeDesktopPlanUsageMaxAge = 30 * time.Minute
-	claudeMinuteReserve          = 2
+	claudeMessagesUrl             = "https://api.anthropic.com/v1/messages"
+	claudeTokenUrl                = "https://platform.claude.com/v1/oauth/token"
+	claudeClientId                = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+	claudeProbeModel              = "claude-haiku-4-5-20251001"
+	claudeDesktopPlanUsageMaxAge  = 30 * time.Minute
+	claudeDesktopResetPriorFloor  = 25.0
+	claudeDesktopResetCurrentCeil = 5.0
+	claudeMinuteReserve           = 2
 )
 
 type claudeReading struct {
@@ -222,11 +224,17 @@ type claudeDesktopFile struct {
 	Samples []claudeDesktopSample `json:"samples"`
 }
 type claudeDesktopSample struct {
-	Timestamp int64 `json:"t"`
-	Usage     struct {
+	Timestamp    int64  `json:"t"`
+	Organization string `json:"org"`
+	Usage        struct {
 		FiveHour float64 `json:"fh"`
 		SevenDay float64 `json:"sd"`
 	} `json:"u"`
+}
+
+type claudeDesktopTimedSample struct {
+	sample    claudeDesktopSample
+	sampledAt time.Time
 }
 
 func claudeFallback(now time.Time, path, cause string) claudeReading {
@@ -246,28 +254,19 @@ func claudeDesktopReading(now time.Time, path, cause string) (ProviderUsage, boo
 	if json.Unmarshal(raw, &file) != nil {
 		return ProviderUsage{}, false
 	}
-	var latest claudeDesktopSample
-	for _, sample := range file.Samples {
-		if sample.Timestamp > latest.Timestamp {
-			latest = sample
-		}
-	}
-	if latest.Timestamp <= 0 {
+	latest, age, ok := latestClaudeDesktopSample(file.Samples, now)
+	if !ok {
 		return ProviderUsage{}, false
 	}
-	age := now.Sub(time.UnixMilli(latest.Timestamp))
-	if age < 0 {
-		age = 0
-	}
-	if age > claudeDesktopPlanUsageMaxAge {
-		return ProviderUsage{}, false
-	}
+	history := claudeDesktopOrganizationHistory(file.Samples, latest.Organization, now)
+	sessionStart, hasSessionStart := claudeDesktopWindowStart(history, func(sample claudeDesktopSample) float64 { return sample.Usage.FiveHour })
+	weeklyStart, hasWeeklyStart := claudeDesktopWindowStart(history, func(sample claudeDesktopSample) float64 { return sample.Usage.SevenDay })
 	provider := unavailable("claude", "Claude", "")
 	markExact(&provider, now.Add(-age))
 	provider.Plan = "subscription"
 	provider.Source = "claude_desktop_plan_usage"
-	provider.Session = &Window{Label: "5h", WindowSeconds: SessionWindowSeconds, UsedPct: clampPct(latest.Usage.FiveHour)}
-	provider.Weekly = &Window{Label: "7d", WindowSeconds: WeeklyWindowSeconds, UsedPct: clampPct(latest.Usage.SevenDay)}
+	provider.Session = claudeDesktopWindow("5h", SessionWindowSeconds, latest.Usage.FiveHour, sessionStart, hasSessionStart, now)
+	provider.Weekly = claudeDesktopWindow("7d", WeeklyWindowSeconds, latest.Usage.SevenDay, weeklyStart, hasWeeklyStart, now)
 	if provider.Weekly.UsedPct >= provider.Session.UsedPct {
 		provider.Representative = "7d"
 	} else {
@@ -276,6 +275,72 @@ func claudeDesktopReading(now time.Time, path, cause string) (ProviderUsage, boo
 	provider.Reason = fmt.Sprintf("Claude Desktop fallback (%s; sample age %s)", cause, age.Round(time.Second))
 	scoreProvider(&provider)
 	return provider, true
+}
+
+func latestClaudeDesktopSample(samples []claudeDesktopSample, now time.Time) (claudeDesktopSample, time.Duration, bool) {
+	var latest claudeDesktopSample
+	for _, sample := range samples {
+		if sample.Timestamp > latest.Timestamp {
+			latest = sample
+		}
+	}
+	if latest.Timestamp <= 0 {
+		return claudeDesktopSample{}, 0, false
+	}
+	sampledAt := time.UnixMilli(latest.Timestamp).UTC()
+	if sampledAt.After(now) {
+		sampledAt = now
+	}
+	age := now.Sub(sampledAt)
+	if age > claudeDesktopPlanUsageMaxAge {
+		return claudeDesktopSample{}, 0, false
+	}
+	return latest, age, true
+}
+
+func claudeDesktopOrganizationHistory(samples []claudeDesktopSample, organization string, now time.Time) []claudeDesktopTimedSample {
+	history := make([]claudeDesktopTimedSample, 0, len(samples))
+	for _, sample := range samples {
+		if sample.Organization != organization {
+			continue
+		}
+		if sample.Timestamp <= 0 {
+			return nil
+		}
+		sampledAt := time.UnixMilli(sample.Timestamp).UTC()
+		if sampledAt.After(now) || (len(history) > 0 && !sampledAt.After(history[len(history)-1].sampledAt)) {
+			return nil
+		}
+		history = append(history, claudeDesktopTimedSample{sample: sample, sampledAt: sampledAt})
+	}
+	return history
+}
+
+func claudeDesktopWindowStart(history []claudeDesktopTimedSample, utilization func(claudeDesktopSample) float64) (time.Time, bool) {
+	var start time.Time
+	for index := 1; index < len(history); index++ {
+		prior := utilization(history[index-1].sample)
+		current := utilization(history[index].sample)
+		if prior > claudeDesktopResetPriorFloor && current <= claudeDesktopResetCurrentCeil {
+			start = history[index].sampledAt
+		}
+	}
+	return start, !start.IsZero()
+}
+
+func claudeDesktopWindow(label string, seconds, used float64, start time.Time, hasStart bool, now time.Time) *Window {
+	window := &Window{Label: label, WindowSeconds: seconds, UsedPct: clampPct(used)}
+	if !hasStart {
+		return window
+	}
+	reset := start.Add(time.Duration(int64(seconds)) * time.Second)
+	if !reset.After(now) {
+		return window
+	}
+	reset = reset.UTC()
+	window.ResetsAt = &reset
+	window.ElapsedPct = elapsedPct(reset, seconds, now)
+	return window
 }
 
 func isTransientClaudeUsageFailure(reason string) bool {
